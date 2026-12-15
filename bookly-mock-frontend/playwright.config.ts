@@ -15,7 +15,8 @@ const PLAYWRIGHT_BASE_URL =
  * Projects:
  *   - smoke:      P0 tests (<10 min), PR gate
  *   - regression: P1 tests (nightly, ~30 min)
- *   - visual:     P2 screenshot comparison (nightly)
+ *   - visual:     responsive layout assertions and screenshots
+ *   - integration: opt-in read-only smoke test against a QA gateway
  */
 export default defineConfig({
   testDir: "./e2e",
@@ -42,23 +43,38 @@ export default defineConfig({
     locale: "es-CO",
     timezoneId: "America/Bogota",
   },
-  globalSetup: "./e2e/global-setup.ts",
+  // Only synthetic, local suites may sign in with fixture accounts.
+  globalSetup: PLAYWRIGHT_DATA_MODE === "mock" && !process.env.BOOKLY_ANONYMOUS_E2E
+    ? "./e2e/global-setup.ts"
+    : undefined,
   globalTeardown: "./e2e/global-teardown.ts",
   projects: [
     {
       name: "smoke",
       testDir: "./e2e/smoke",
+      testIgnore: PLAYWRIGHT_DATA_MODE === "serve" ? /.*/ : [],
       timeout: 60_000,
       use: { ...devices["Desktop Chrome"] },
     },
     {
       name: "regression",
       testDir: "./e2e/regression",
+      testIgnore: PLAYWRIGHT_DATA_MODE === "serve" ? /.*/ : [],
+      timeout: 60_000,
       use: { ...devices["Desktop Chrome"] },
     },
     {
       name: "visual",
       testDir: "./e2e/visual",
+      testIgnore: PLAYWRIGHT_DATA_MODE === "serve" ? /.*/ : [],
+      timeout: 60_000,
+      use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "integration",
+      testDir: "./e2e/integration",
+      testIgnore: PLAYWRIGHT_DATA_MODE === "serve" ? [] : /.*/,
+      timeout: 60_000,
       use: { ...devices["Desktop Chrome"] },
     },
   ],

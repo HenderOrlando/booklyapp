@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures/base-test";
 import { authStatePath } from "../fixtures/test-users";
 import { gotoWithLocale, waitForPageReady } from "../helpers/navigation.helper";
 
@@ -26,9 +26,8 @@ test.describe("Profile regression", () => {
     await page.getByTestId("profile-first-name-input").fill(nextFirstName);
     await page.getByTestId("profile-last-name-input").fill(nextLastName);
     await page.getByTestId("profile-phone-input").fill(nextPhone);
-    await page
-      .getByTestId("profile-document-type-select")
-      .selectOption(nextDocumentType);
+    await page.getByTestId("profile-document-type-select").click();
+    await page.getByRole("option", { name: /Cédula de Extranjería|Foreigner ID/i }).click();
     await page
       .getByTestId("profile-document-number-input")
       .fill(nextDocumentNumber);
@@ -94,8 +93,10 @@ test.describe("Profile regression", () => {
     await gotoWithLocale(page, "/profile");
     await waitForPageReady(page);
 
-    await page.getByTestId("preferences-language-select").selectOption("en");
-    await page.getByTestId("preferences-theme-select").selectOption("dark");
+    await page.getByTestId("preferences-language-select").click();
+    await page.getByRole("option", { name: "English", exact: true }).click();
+    await page.getByTestId("preferences-theme-select").click();
+    await page.getByRole("option", { name: /^(Oscuro|Dark)$/i }).click();
     await page
       .getByTestId("preferences-timezone-input")
       .fill("America/New_York");
@@ -108,12 +109,8 @@ test.describe("Profile regression", () => {
       timeout: 10000,
     });
 
-    await expect(page.getByTestId("preferences-language-select")).toHaveValue(
-      "en",
-    );
-    await expect(page.getByTestId("preferences-theme-select")).toHaveValue(
-      "dark",
-    );
+    await expect(page.getByTestId("preferences-language-select")).toHaveText("English");
+    await expect(page.getByTestId("preferences-theme-select")).toHaveText(/^(Oscuro|Dark)$/i);
     await expect(page.getByTestId("preferences-timezone-input")).toHaveValue(
       "America/New_York",
     );

@@ -5,6 +5,7 @@ on:
     paths:
       - 'bookly-mock-frontend/**'
       - '.github/workflows/e2e-frontend.yml'
+      - '.github/workflows/frontend.yml'
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
@@ -13,104 +14,120 @@ on:
         description: 'Suite to run'
         default: 'smoke'
         type: choice
-        options:
-          - smoke
-          - regression
-          - visual
-          - all
+        options: [smoke, regression, visual, integration, all]
+  workflow_call:
+    inputs:
+      suite:
+        type: string
+        default: all
 
 permissions:
   contents: read
 
 jobs:
-  e2e-smoke:
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'smoke' || inputs.suite == 'all'))
+  select:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    outputs:
+      projects: ${{ steps.suites.outputs.projects }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Cache npm
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('bookly-mock-frontend/package-lock.json') }}
-      - run: npm ci
-        working-directory: bookly-mock-frontend
-      - run: npx playwright install --with-deps chromium
-        working-directory: bookly-mock-frontend
-      - run: npx playwright test --project=smoke
-        working-directory: bookly-mock-frontend
+      - id: suites
         env:
-          NEXT_PUBLIC_DATA_MODE: mock
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: e2e-smoke-report
-          path: bookly-mock-frontend/playwright-report/
-          retention-days: 7
+          EVENT: ${{ github.event_name }}
+          SUITE: ${{ inputs.suite }}
+        shell: bash
+        run: |
+          case "$EVENT/$SUITE" in
+            pull_request/) projects='["smoke","regression","visual"]' ;;
+            schedule/) projects='["regression","visual"]' ;;
+            */all) projects='["smoke","regression","visual","integration"]' ;;
+            */smoke|*/regression|*/visual|*/integration) projects="[\"$SUITE\"]" ;;
+            *) echo "::error::Unknown suite or event"; exit 1 ;;
+          esac
+          echo "projects=$projects" >> "$GITHUB_OUTPUT"
 
-  e2e-regression:
-    if: >
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'regression' || inputs.suite == 'all'))
+  e2e:
+    needs: select
+    name: e2e-${{ matrix.project }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.select.outputs.projects) }}
+    defaults:
+      run:
+        working-directory: bookly-mock-frontend
+        shell: bash
+    env:
+      SUITE: ${{ matrix.project }}
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+      BOOKLY_ANONYMOUS_E2E: ${{ (matrix.project == 'visual' || matrix.project == 'integration') && '1' || '' }}
+      PLAYWRIGHT_DATA_MODE: ${{ matrix.project == 'integration' && 'serve' || 'mock' }}
+      NEXT_PUBLIC_DATA_MODE: ${{ matrix.project == 'integration' && 'serve' || 'mock' }}
+      PLAYWRIGHT_USE_DIRECT_SERVICES: 'false'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - name: Cache npm
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('bookly-mock-frontend/package-lock.json') }}
-      - run: npm ci
-        working-directory: bookly-mock-frontend
-      - run: npx playwright install --with-deps chromium
-        working-directory: bookly-mock-frontend
-      - run: npx playwright test --project=regression
-        working-directory: bookly-mock-frontend
+          node-version: 22
+          cache: npm
+          cache-dependency-path: bookly-mock-frontend/package-lock.json
+      - name: Check QA gateway before running integration
+        if: matrix.project == 'integration'
         env:
-          NEXT_PUBLIC_DATA_MODE: mock
-      - uses: actions/upload-artifact@v4
+          QA_ORIGIN: ${{ vars.BOOKLY_QA_GATEWAY_URL }}
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const raw = process.env.QA_ORIGIN || "";
+          let url;
+          try { url = new URL(raw); } catch {}
+          if (!url || url.protocol !== "https:" || raw !== url.origin) {
+            console.error("::error::BOOKLY_QA_GATEWAY_URL must be the approved HTTPS QA origin, with no path, credentials or trailing slash.");
+            process.exit(1);
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, "NEXT_PUBLIC_API_GATEWAY_URL=" + url.origin + "\n");
+          NODE
+      - name: Record candidate identity
+        run: |
+          mkdir -p e2e-audit
+          printf 'commit=%s\nref=%s\nrun=%s\nattempt=%s\nproject=%s\nmode=%s\nnode=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SUITE" \
+            "$PLAYWRIGHT_DATA_MODE" "$(node -v)" > e2e-audit/build.txt
+          sha256sum package-lock.json playwright.config.ts >> e2e-audit/build.txt
+          rm -f e2e-results.json
+      - run: npm ci
+      - name: Confirm test selection before installing the browser
+        run: |
+          set -eo pipefail
+          ./node_modules/.bin/playwright test --list --project="$SUITE" --reporter=list | tee e2e-audit/discovery.txt
+      - run: ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Run the selected tests
+        run: ./node_modules/.bin/playwright test --project="$SUITE"
+      - name: Require an actual passing test and record totals
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const {stats} = JSON.parse(fs.readFileSync("e2e-results.json", "utf8"));
+          fs.writeFileSync("e2e-audit/totals.json", JSON.stringify(stats, null, 2));
+          if (!(stats.expected > 0) || stats.unexpected !== 0 || stats.flaky !== 0) {
+            throw new Error("Missing, failed or flaky tests");
+          }
+          NODE
+      - name: Archive discovery and verification summary
+        uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: e2e-regression-report
-          path: |
-            bookly-mock-frontend/playwright-report/
-            bookly-mock-frontend/test-results/
+          name: e2e-${{ matrix.project }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: bookly-mock-frontend/e2e-audit/
           retention-days: 30
-
-  e2e-visual:
-    if: >
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'visual' || inputs.suite == 'all'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Archive layout evidence from synthetic tests
+        uses: actions/upload-artifact@v4
+        if: always() && matrix.project == 'visual'
         with:
-          node-version: 20
-      - run: npm ci
-        working-directory: bookly-mock-frontend
-      - run: npx playwright install --with-deps chromium
-        working-directory: bookly-mock-frontend
-      - run: npx playwright test --project=visual
-        working-directory: bookly-mock-frontend
-        env:
-          NEXT_PUBLIC_DATA_MODE: mock
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: e2e-visual-report
-          path: |
-            bookly-mock-frontend/playwright-report/
-            bookly-mock-frontend/test-results/
-          retention-days: 30
+          name: visual-${{ github.sha }}-${{ github.run_attempt }}
+          path: bookly-mock-frontend/playwright-report/
+          retention-days: 7

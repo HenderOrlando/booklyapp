@@ -16,7 +16,15 @@ permissions:
   packages: write
 
 jobs:
+  quality:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/e2e-frontend.yml
+    with:
+      suite: all
+
   build:
+    needs: quality
     permissions:
       contents: read
       packages: write
